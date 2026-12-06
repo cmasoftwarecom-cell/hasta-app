@@ -33,20 +33,16 @@ test('staging verifier requires HTTP 200 even when non-200 responses have correc
   for (const status of [302, 202, 503]) await assert.rejects(check(status), new RegExp(`expected HTTP 200, got ${status}`));
 });
 
-test('staging deploy wires the server image build to the protected manual job', () => {
+test('staging deploy wires image build and verification to the protected manual job', () => {
   assert.match(workflow, /workflow_dispatch:/);
   assert.doesNotMatch(workflow, /(?:^|\n)  (?:push|pull_request):/);
   assert.match(workflow, /if: github\.ref == 'refs\/heads\/main'/);
   assert.match(workflow, /environment:\s*\n\s+name: staging/);
   assert.match(workflow, /git -C deployment-source merge-base --is-ancestor "\$sha" origin\/main/);
   assert.match(workflow, /deploy-staging\.sh build "\$DEPLOY_SHA" deployment-source "\$RUNNER_TEMP\/api\.tar\.gz"/);
-});
-
-test('staging deploy sends the built archive before running the tracked verifier', () => {
   assert.ok(workflow.includes(`deploy-staging.sh ship "$DEPLOY_SHA" "$RUNNER_TEMP/api.tar.gz" ${url}`));
   assert.doesNotMatch(workflow, /api\.tar\.gz\s*<\s*\/dev\/null/);
 });
-
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'hasta-deploy-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -88,8 +84,11 @@ command=\${command//\\/etc\\/hasta\\/api.env/$RUNNER_TEMP\\/api.env}
 sh -c "$command" < "$input"
 `,
     dig: 'echo 192.0.2.10',
+    sleep: ':',
     curl: `
 if [[ "$1" == -sSv ]]; then echo '* SSL certificate verify ok.' >&2; exit; fi
+if [[ \${STARTING:-0} == 1 && ! -f "$RUNNER_TEMP/probes" ]]; then HTTP_CODE=503; fi
+echo probe >> "$RUNNER_TEMP/probes"
 cp "$RUNNER_TEMP/remote/CURRENT" "$RUNNER_TEMP/current-during-health"
 [[ \${FAIL_HEALTH:-0} == 0 ]] || exit 22
 printf '{"status":"ok","env":"staging","commit":"%s"}\\n%s' "$BAKED" "\${HTTP_CODE:-200}"`,
@@ -108,8 +107,7 @@ printf '{"status":"ok","env":"staging","commit":"%s"}\\n%s' "$BAKED" "\${HTTP_CO
   });
   return { dir, archive, run };
 }
-
-test('staging deploy builds the selected SHA and transfers the same nonempty archive', (t) => {
+for (const starting of ['0', '1']) test(`staging deploy transfers and verifies the image (cold start: ${starting})`, (t) => {
   const { dir, archive, run } = fixture(t);
   const build = run(['build', sha, 'deployment-source', archive]);
   assert.equal(build.status, 0, build.stderr);
@@ -118,8 +116,9 @@ test('staging deploy builds the selected SHA and transfers the same nonempty arc
     `run --rm --entrypoint cat hasta-api:${sha} /app/dist/build-commit`,
     `save hasta-api:${sha}`,
   ]);
-  const ship = run(['ship', sha, archive, url]);
+  const ship = run(['ship', sha, archive, url], { STARTING: starting });
   assert.equal(ship.status, 0, ship.stderr);
+  assert.equal(readFileSync(join(dir, 'probes'), 'utf8'), 'probe\n'.repeat(Number(starting) + 1));
   assert.deepEqual(readFileSync(join(dir, 'received')), readFileSync(archive));
   assert.equal(gunzipSync(readFileSync(archive)).toString(), 'synthetic docker archive');
   assert.match(readFileSync(join(dir, 'ssh-request'), 'utf8'), /StrictHostKeyChecking=yes/);
@@ -151,11 +150,12 @@ test('staging deploy leaves the current container untouched if the remote docker
   assert.equal(readFileSync(join(dir, 'remote/CURRENT'), 'utf8'), `${previous}\n`);
 });
 
-for (const [failure, value] of [['FAIL_RUN', '1'], ['FAIL_HEALTH', '1'], ['HTTP_CODE', '302']]) {
-  test(`staging deploy restores last verified release on ${failure}`, (t) => {
+for (const [failure, value] of [['FAIL_RUN', '1'], ['FAIL_HEALTH', '1'], ['HTTP_CODE', '302'], ['HTTP_CODE', '503']]) {
+  test(`staging deploy restores last verified release on ${failure}=${value}`, (t) => {
     const { dir, archive, run } = fixture(t);
     assert.equal(run(['build', sha, 'deployment-source', archive]).status, 0);
     assert.notEqual(run(['ship', sha, archive, url], { [failure]: value }).status, 0);
+    if (failure !== 'FAIL_RUN') assert.equal(readFileSync(join(dir, 'probes'), 'utf8'), 'probe\n'.repeat(6));
     assert.equal(readFileSync(join(dir, 'remote/CURRENT'), 'utf8'), `${previous}\n`);
     assert.equal(readFileSync(join(dir, 'container-state/hasta-api'), 'utf8'), 'old-container');
     assert.match(readFileSync(join(dir, 'docker.log'), 'utf8'), /rm -f candidate\n[\s\S]*start old-container\n/);

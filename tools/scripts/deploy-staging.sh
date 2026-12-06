@@ -112,7 +112,11 @@ REMOTE
     trap 'exit 130' INT
     trap 'exit 143' TERM
     remote_phase stage < "$archive"
-    bash docs/repo-ready/verify-staging.sh "$health_url" "$sha"
+    for attempt in {1..6}; do
+      if timeout -k 1s 8s bash docs/repo-ready/verify-staging.sh "$health_url" "$sha"; then break; fi
+      (( attempt < 6 )) || { echo 'Candidate did not become ready; rolling back.' >&2; exit 1; }
+      sleep 2
+    done
     # Do not undo a verified release if the commit reply is lost.
     pending=false
     remote_phase commit </dev/null
